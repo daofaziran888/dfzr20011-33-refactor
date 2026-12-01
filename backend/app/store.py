@@ -29,6 +29,14 @@ class Store:
                 "CREATE TABLE IF NOT EXISTS cross_refs (source_module TEXT, source_id INTEGER, "
                 "target_module TEXT, target_id INTEGER, ref_type TEXT, PRIMARY KEY (source_module, source_id, target_module, target_id, ref_type))"
             )
+            # 离线回传幂等台账：客户端登记键 -> 首次办理的服务端回条。
+            # 自动回传与手动按钮并发、迟到回复或断网重试时，同一 client_key 只登记一次，
+            # 重复送达一律返回原回条（同一 entry id 与提示）。
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS offline_receipts ("
+                "client_key TEXT PRIMARY KEY, module TEXT NOT NULL, entry_id INTEGER NOT NULL, "
+                "message TEXT NOT NULL, created_at TEXT NOT NULL)"
+            )
             db.executemany(
                 "INSERT OR IGNORE INTO modules VALUES (?,?)",
                 [
@@ -313,6 +321,58 @@ class Store:
     def link_marker_to_route(self, marker_id, route_id):
         """Link a marker as waypoint on a patrol route."""
         return self.link_ref("marker", marker_id, "patrol_route", route_id, "waypoint_on")
+
+    # ── 离线回传幂等回条 ──
+
+    def get_client_receipt(self, client_key: str) -> dict[str, Any] | None:
+        """按客户端登记键取回首次办理的原回条；没有则返回 None。"""
+        if not client_key:
+            return None
+        db = self._active_db()
+        if db is not None:
+            row = db.execute(
+                "SELECT client_key, module, entry_id, message, created_at "
+                "FROM offline_receipts WHERE client_key=?",
+                (client_key,),
+            ).fetchone()
+        else:
+            with closing(self.connect()) as conn:
+                row = conn.execute(
+                    "SELECT client_key, module, entry_id, message, created_at "
+                    "FROM offline_receipts WHERE client_key=?",
+                    (client_key,),
+                ).fetchone()
+        if row is None:
+            return None
+        return {
+            "clientKey": row[0],
+            "module": row[1],
+            "id": row[2],
+            "message": row[3],
+            "createdAt": row[4],
+        }
+
+    def save_client_receipt(
+        self, client_key: str, module: str, entry_id: int, message: str, created_at: str
+    ) -> bool:
+        """写入幂等回条。返回 True 表示本次首次写入；False 表示键已存在（并发重复送达）。"""
+        if not client_key:
+            return True
+        db = self._active_db()
+        if db is not None:
+            cursor = db.execute(
+                "INSERT OR IGNORE INTO offline_receipts "
+                "(client_key, module, entry_id, message, created_at) VALUES (?,?,?,?,?)",
+                (client_key, module, entry_id, message, created_at),
+            )
+            return cursor.rowcount > 0
+        with closing(self.connect()) as conn, conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO offline_receipts "
+                "(client_key, module, entry_id, message, created_at) VALUES (?,?,?,?,?)",
+                (client_key, module, entry_id, message, created_at),
+            )
+            return cursor.rowcount > 0
 
     def get_route_samples(self, route_id):
         """Get all water samples for a patrol route."""

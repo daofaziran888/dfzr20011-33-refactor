@@ -315,6 +315,78 @@ class TestOfflineSync(unittest.TestCase):
         route_species = store.get_route_species(2)
         self.assertGreater(len(route_species), 0)
 
+    def test_17_offline_batch_returns_per_item_outcomes(self):
+        """逐条回条：outcomes 带 clientKey 与服务端 entry id，且与提交对齐"""
+        before = len(store.rows("photo"))
+        batch = [
+            {
+                "_module": "photo", "_client_key": "client-A-001",
+                "拍摄位置": "岸边A拍摄点", "拍摄时间": "2026-12-01",
+                "图片描述": "A 岸边影像", "分类标签": "岸线变化",
+            },
+            {
+                "_module": "photo", "_client_key": "client-B-001",
+                "拍摄位置": "岸边B拍摄点", "拍摄时间": "2026-12-01",
+                "图片描述": "B 岸边影像", "分类标签": "岸线变化",
+            },
+        ]
+        result = self.sync.receive_offline_batch(batch)
+        self.assertEqual(result["synced"], 2)
+        self.assertEqual(result["failed"], 0)
+        outcomes = result["outcomes"]
+        self.assertEqual([o["clientKey"] for o in outcomes[:2]], ["client-A-001", "client-B-001"])
+        self.assertTrue(all(o["ok"] and isinstance(o["id"], int) for o in outcomes[:2]))
+        ids = [o["id"] for o in outcomes[:2]]
+        self.assertEqual(len(set(ids)), 2)
+        # 回条提示与普通登记一致
+        self.assertEqual(outcomes[0]["message"], "影像记录已登记")
+        after = len(store.rows("photo"))
+        self.assertEqual(after, before + 2)
+        # 台账可按 clientKey 找回原回条
+        receipt_a = store.get_client_receipt("client-A-001")
+        self.assertIsNotNone(receipt_a)
+        self.assertEqual(receipt_a["id"], ids[0])
+
+    def test_18_same_client_key_redelivery_returns_original_receipt(self):
+        """自动与手动并发/迟到回复导致同一键重复送达：只登记一次并回原回条"""
+        before = len(store.rows("photo"))
+        batch = [{
+            "_module": "photo", "_client_key": "client-dup-001",
+            "拍摄位置": "同一张岸边影像", "拍摄时间": "2026-12-01",
+            "图片描述": "并发去重",
+        }]
+        first = self.sync.receive_offline_batch(batch)
+        first_outcome = next(o for o in first["outcomes"] if o.get("clientKey") == "client-dup-001")
+        self.assertTrue(first_outcome["ok"])
+        self.assertFalse(first_outcome.get("duplicate"))
+        first_id = first_outcome["id"]
+
+        second = self.sync.receive_offline_batch(batch)
+        second_outcome = next(o for o in second["outcomes"] if o.get("clientKey") == "client-dup-001")
+        self.assertTrue(second_outcome["ok"])
+        self.assertTrue(second_outcome["duplicate"])
+        self.assertEqual(second_outcome["id"], first_id)
+        self.assertEqual(second_outcome["message"], first_outcome["message"])
+        # 没有产生第二条登记
+        self.assertEqual(len(store.rows("photo")), before + 1)
+
+    def test_19_partial_batch_isolates_failed_item(self):
+        """一批中一条非法、一条合法：合法条落地，非法条在 outcomes 中失败且不影响另一条"""
+        before_photo = len(store.rows("photo"))
+        batch = [
+            {"_module": "photo", "_client_key": "client-ok-009",
+             "拍摄位置": "可落地的A点", "拍摄时间": "2026-12-01", "图片描述": "A"},
+            {"_module": "missing_module", "_client_key": "client-bad-009", "x": 1},
+        ]
+        result = self.sync.receive_offline_batch(batch)
+        self.assertEqual(result["synced"], 1)
+        self.assertEqual(result["failed"], 1)
+        by_key = {o.get("clientKey"): o for o in result["outcomes"]}
+        self.assertTrue(by_key["client-ok-009"]["ok"])
+        self.assertFalse(by_key["client-bad-009"]["ok"])
+        self.assertIn("未知模块", by_key["client-bad-009"]["error"])
+        self.assertEqual(len(store.rows("photo")), before_photo + 1)
+
 
 if __name__ == "__main__":
     unittest.main()
